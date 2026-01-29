@@ -1,0 +1,338 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Slither Multiplayer</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #0a0a0a;
+    overflow: hidden;
+    font-family: 'Segoe UI', sans-serif;
+    cursor: none;
+  }
+  canvas { display: block; }
+
+  #hud {
+    position: fixed; top: 20px; left: 20px;
+    color: #fff; z-index: 10; pointer-events: none;
+  }
+  #hud .score { font-size: 28px; font-weight: 700; text-shadow: 0 0 10px rgba(0,255,150,0.5); }
+  #hud .length { font-size: 14px; color: rgba(255,255,255,0.5); margin-top: 4px; }
+  #hud .players { font-size: 12px; color: rgba(255,255,255,0.3); margin-top: 4px; }
+
+  #minimap {
+    position: fixed; bottom: 20px; right: 20px;
+    width: 160px; height: 160px;
+    border: 1px solid rgba(255,255,255,0.15);
+    border-radius: 8px; background: rgba(0,0,0,0.5);
+    z-index: 10; pointer-events: none;
+  }
+
+  #leaderboard {
+    position: fixed; top: 20px; right: 20px;
+    background: rgba(0,0,0,0.6);
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 10px; padding: 14px 18px;
+    z-index: 10; pointer-events: none; min-width: 160px;
+  }
+  #leaderboard h3 { font-size: 11px; text-transform: uppercase; letter-spacing: 2px; color: rgba(255,255,255,0.4); margin-bottom: 8px; }
+  .entry { font-size: 13px; color: rgba(255,255,255,0.7); padding: 2px 0; display: flex; justify-content: space-between; }
+  .entry.me { color: #00ff96; font-weight: 700; }
+
+  .overlay {
+    position: fixed; inset: 0;
+    background: rgba(5,5,15,0.9);
+    display: flex; flex-direction: column; justify-content: center; align-items: center;
+    z-index: 100; gap: 16px; transition: opacity 0.4s;
+  }
+  .overlay.hidden { opacity: 0; pointer-events: none; }
+  .overlay h1 { font-size: 48px; font-weight: 900; background: linear-gradient(135deg, #00ff96, #00b4ff); -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
+  .overlay h2 { font-size: 24px; color: #ff4466; }
+  .overlay input {
+    background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.2);
+    border-radius: 8px; padding: 12px 20px; font-size: 18px; color: #fff;
+    text-align: center; outline: none; width: 240px; font-family: inherit;
+  }
+  .overlay input::placeholder { color: rgba(255,255,255,0.3); }
+  .overlay p { font-size: 13px; color: rgba(255,255,255,0.35); }
+  .overlay .final { font-size: 16px; color: rgba(255,255,255,0.6); }
+  .overlay .status { font-size: 12px; color: rgba(255,255,255,0.25); margin-top: 8px; }
+
+  #boost-bar {
+    position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%);
+    width: 200px; height: 6px; background: rgba(255,255,255,0.1);
+    border-radius: 3px; z-index: 10; pointer-events: none;
+  }
+  #boost-fill { height: 100%; background: linear-gradient(90deg, #00ff96, #00b4ff); border-radius: 3px; width: 100%; transition: width 0.1s; }
+</style>
+</head>
+<body>
+
+<canvas id="game"></canvas>
+
+<div id="hud">
+  <div class="score" id="score">0</div>
+  <div class="length" id="length-display">Length: 10</div>
+  <div class="players" id="players-display"></div>
+</div>
+
+<canvas id="minimap" width="160" height="160"></canvas>
+
+<div id="leaderboard">
+  <h3>Leaderboard</h3>
+  <div id="lb-entries"></div>
+</div>
+
+<div id="boost-bar"><div id="boost-fill"></div></div>
+
+<div class="overlay" id="start-screen">
+  <h1>SLITHER</h1>
+  <p style="color:rgba(255,255,255,0.5);">Multiplayer</p>
+  <input type="text" id="name-input" placeholder="Enter your name" maxlength="12" autofocus>
+  <p>Press Enter to play</p>
+  <div class="status" id="conn-status">Connecting...</div>
+</div>
+
+<div class="overlay hidden" id="death-screen">
+  <h2>GAME OVER</h2>
+  <div class="final" id="final-score"></div>
+  <p>Press Enter to retry</p>
+</div>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const mmCanvas = document.getElementById('minimap');
+const mmCtx = mmCanvas.getContext('2d');
+
+let W, H;
+function resize() { W = canvas.width = innerWidth; H = canvas.height = innerHeight; }
+resize();
+addEventListener('resize', resize);
+
+let ws, playerId, worldSize = 4000;
+let gameSnakes = [], gameFoods = [], leaderboard = [];
+let alive = false, gameStarted = false;
+let mouseX = 0, mouseY = 0, boosting = false;
+let useKeyboard = false, keyAngle = 0;
+var keysDown = {};
+let boostEnergy = 100;
+let camera = { x: 2000, y: 2000 };
+let playerName = '';
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(proto + '://' + location.host);
+
+  ws.onopen = function() {
+    document.getElementById('conn-status').textContent = 'Connected!';
+  };
+
+  ws.onmessage = function(e) {
+    var msg = JSON.parse(e.data);
+    if (msg.type === 'joined') {
+      playerId = msg.id;
+      worldSize = msg.world;
+      alive = true;
+      gameStarted = true;
+    }
+    if (msg.type === 'state') {
+      gameSnakes = msg.snakes;
+      gameFoods = msg.foods;
+      leaderboard = msg.leaderboard;
+      if (!msg.alive && gameStarted) {
+        var me = msg.snakes.find(function(s) { return s.id === playerId; });
+        document.getElementById('final-score').textContent = 'Score: ' + (me ? me.score : 0);
+        document.getElementById('death-screen').classList.remove('hidden');
+        gameStarted = false;
+        alive = false;
+      }
+      playerId = msg.playerId;
+    }
+  };
+
+  ws.onclose = function() {
+    document.getElementById('conn-status').textContent = 'Disconnected. Reconnecting...';
+    setTimeout(connect, 2000);
+  };
+}
+connect();
+
+canvas.addEventListener('mousemove', function(e) { mouseX = e.clientX; mouseY = e.clientY; useKeyboard = false; });
+canvas.addEventListener('mousedown', function() { boosting = true; });
+canvas.addEventListener('mouseup', function() { boosting = false; });
+canvas.addEventListener('touchstart', function(e) { mouseX = e.touches[0].clientX; mouseY = e.touches[0].clientY; boosting = true; });
+canvas.addEventListener('touchmove', function(e) { mouseX = e.touches[0].clientX; mouseY = e.touches[0].clientY; e.preventDefault(); });
+canvas.addEventListener('touchend', function() { boosting = false; });
+
+document.getElementById('name-input').addEventListener('keydown', function(e) {
+  if (e.key === 'Enter' && ws && ws.readyState === 1) {
+    playerName = e.target.value.trim() || 'Player';
+    ws.send(JSON.stringify({ type: 'join', name: playerName }));
+    document.getElementById('start-screen').classList.add('hidden');
+  }
+});
+
+document.addEventListener('keydown', function(e) {
+  if (!alive && !document.getElementById('death-screen').classList.contains('hidden') && e.key === 'Enter') {
+    document.getElementById('death-screen').classList.add('hidden');
+    ws.send(JSON.stringify({ type: 'respawn', name: playerName }));
+    return;
+  }
+  if (['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','w','a','s','d',' '].indexOf(e.key) !== -1) {
+    keysDown[e.key] = true;
+    useKeyboard = true;
+    if (e.key === ' ') boosting = true;
+    e.preventDefault();
+  }
+});
+document.addEventListener('keyup', function(e) {
+  delete keysDown[e.key];
+  if (e.key === ' ') boosting = false;
+});
+
+setInterval(function() {
+  if (!ws || ws.readyState !== 1 || !alive) return;
+  if (useKeyboard) {
+    var dx = 0, dy = 0;
+    if (keysDown['ArrowLeft'] || keysDown['a']) dx -= 1;
+    if (keysDown['ArrowRight'] || keysDown['d']) dx += 1;
+    if (keysDown['ArrowUp'] || keysDown['w']) dy -= 1;
+    if (keysDown['ArrowDown'] || keysDown['s']) dy += 1;
+    if (dx !== 0 || dy !== 0) keyAngle = Math.atan2(dy, dx);
+  }
+  var angle = useKeyboard ? keyAngle : Math.atan2(mouseY - H / 2, mouseX - W / 2);
+  if (boosting && boostEnergy > 0) boostEnergy = Math.max(0, boostEnergy - 1);
+  else if (!boosting) boostEnergy = Math.min(100, boostEnergy + 0.6);
+  document.getElementById('boost-fill').style.width = boostEnergy + '%';
+  ws.send(JSON.stringify({ type: 'input', angle: angle, boosting: boosting && boostEnergy > 0 }));
+}, 1000 / 30);
+
+function drawGrid(cx, cy) {
+  var sp = 40;
+  ctx.strokeStyle = 'rgba(255,255,255,0.04)';
+  var sx = -((cx - W / 2) % sp);
+  var sy = -((cy - H / 2) % sp);
+  for (var x = sx; x < W; x += sp) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, H); ctx.stroke(); }
+  for (var y = sy; y < H; y += sp) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(W, y); ctx.stroke(); }
+}
+
+function drawBorder(cx, cy) {
+  ctx.strokeStyle = 'rgba(255,50,50,0.4)';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(-cx + W / 2, -cy + H / 2, worldSize, worldSize);
+  ctx.lineWidth = 1;
+}
+
+function drawFood(cx, cy, time) {
+  for (var i = 0; i < gameFoods.length; i++) {
+    var f = gameFoods[i];
+    var sx = f.x - cx + W / 2;
+    var sy = f.y - cy + H / 2;
+    if (sx < -20 || sx > W + 20 || sy < -20 || sy > H + 20) continue;
+    var r = 4 + f.value * 1.5;
+    var pr = r + Math.sin(time * 0.003 + f.id) * 1.5;
+    var color = 'hsl(' + f.hue + ', 80%, 60%)';
+    ctx.beginPath(); ctx.arc(sx, sy, pr + 6, 0, Math.PI * 2);
+    ctx.fillStyle = color; ctx.globalAlpha = 0.12; ctx.fill();
+    ctx.beginPath(); ctx.arc(sx, sy, pr, 0, Math.PI * 2);
+    ctx.fillStyle = color; ctx.globalAlpha = 0.8; ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawSnake(s, cx, cy) {
+  var segs = s.segments;
+  var r = 8 + Math.min(s.length * 0.15, 12);
+
+  for (var i = segs.length - 1; i >= 0; i--) {
+    var sx = segs[i][0] - cx + W / 2;
+    var sy = segs[i][1] - cy + H / 2;
+    var t = i / segs.length;
+    var sr = r * (0.5 + t * 0.5);
+    ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+    ctx.fillStyle = (i % 2 === 0) ? s.colors[0] : s.colors[1];
+    ctx.globalAlpha = 0.9; ctx.fill();
+    if (s.boosting) {
+      ctx.beginPath(); ctx.arc(sx, sy, sr + 4, 0, Math.PI * 2);
+      ctx.fillStyle = s.colors[0]; ctx.globalAlpha = 0.15; ctx.fill();
+    }
+  }
+  ctx.globalAlpha = 1;
+
+  var hx = s.x - cx + W / 2;
+  var hy = s.y - cy + H / 2;
+  var eyeOff = r * 0.4, eyeR = r * 0.3;
+  for (var si = 0; si < 2; si++) {
+    var side = si === 0 ? -1 : 1;
+    var ex = hx + Math.cos(s.angle - side * 0.5) * eyeOff;
+    var ey = hy + Math.sin(s.angle - side * 0.5) * eyeOff;
+    ctx.beginPath(); ctx.arc(ex, ey, eyeR, 0, Math.PI * 2);
+    ctx.fillStyle = '#fff'; ctx.fill();
+    ctx.beginPath(); ctx.arc(ex + Math.cos(s.angle) * eyeR * 0.3, ey + Math.sin(s.angle) * eyeR * 0.3, eyeR * 0.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#111'; ctx.fill();
+  }
+
+  if (s.id !== playerId) {
+    ctx.font = '12px Segoe UI, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(255,255,255,0.5)';
+    ctx.fillText(s.name, hx, hy - r - 10);
+  }
+}
+
+function drawMinimap() {
+  mmCtx.clearRect(0, 0, 160, 160);
+  var scale = 160 / worldSize;
+  for (var i = 0; i < gameSnakes.length; i++) {
+    var s = gameSnakes[i];
+    mmCtx.beginPath();
+    mmCtx.arc(s.x * scale, s.y * scale, s.id === playerId ? 3 : 2, 0, Math.PI * 2);
+    mmCtx.fillStyle = s.id === playerId ? '#00ff96' : s.colors[0];
+    mmCtx.globalAlpha = s.id === playerId ? 1 : 0.6;
+    mmCtx.fill();
+  }
+  mmCtx.globalAlpha = 1;
+}
+
+function updateLeaderboard() {
+  var html = '';
+  for (var i = 0; i < leaderboard.length; i++) {
+    var s = leaderboard[i];
+    var cls = s.id === playerId ? ' me' : '';
+    html += '<div class="entry' + cls + '"><span>' + (i+1) + '. ' + s.name + '</span><span>' + s.score + '</span></div>';
+  }
+  document.getElementById('lb-entries').innerHTML = html;
+}
+
+function loop(time) {
+  requestAnimationFrame(loop);
+  var me = null;
+  for (var i = 0; i < gameSnakes.length; i++) {
+    if (gameSnakes[i].id === playerId) { me = gameSnakes[i]; break; }
+  }
+  if (me) {
+    camera.x += (me.x - camera.x) * 0.1;
+    camera.y += (me.y - camera.y) * 0.1;
+  }
+  ctx.fillStyle = '#0a0e14';
+  ctx.fillRect(0, 0, W, H);
+  drawGrid(camera.x, camera.y);
+  drawBorder(camera.x, camera.y);
+  drawFood(camera.x, camera.y, time);
+  for (var j = 0; j < gameSnakes.length; j++) drawSnake(gameSnakes[j], camera.x, camera.y);
+  if (me) {
+    document.getElementById('score').textContent = me.score;
+    document.getElementById('length-display').textContent = 'Length: ' + me.length;
+  }
+  document.getElementById('players-display').textContent = 'Players: ' + gameSnakes.length;
+  drawMinimap();
+  updateLeaderboard();
+}
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
